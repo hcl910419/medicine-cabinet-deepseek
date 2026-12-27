@@ -38,6 +38,17 @@ const DEFAULT_API_CONFIG: MedicalApiConfig = {
 let activeFileHandle: FileSystemFileHandle | null = null;
 // 服务器端数据的版本号，用于多设备并发写入时的冲突检测
 let serverRevision = 0;
+// 同页面串行化同步请求，避免连续操作发出多个带相同 baseRevision 的 POST 自撞 409
+let syncQueue: Promise<void> = Promise.resolve();
+
+/** 409 冲突专用错误：界面应按「已拉取最新数据，请重试」温和提示，而非「同步失败」红色报错 */
+class ServerConflictError extends Error {
+  readonly isConflict = true;
+  constructor(message = '药箱已被其他设备更新，已拉取最新数据，请重试本次操作') {
+    super(message);
+    this.name = 'ServerConflictError';
+  }
+}
 
 // IndexedDB 助手用于存储 FileSystemHandle
 const idb = {
@@ -135,8 +146,16 @@ export const db = {
     safeSet(DB_METADATA_KEY, JSON.stringify(meta));
   },
 
+  /** 同步入口：串行排队，确保同一页面不会并发发出多个带相同 baseRevision 的 POST */
+  syncToFile: (): Promise<void> => {
+    const run = syncQueue.then(() => db.syncToFileInternal(), () => db.syncToFileInternal());
+    // 队列只关心「上一次已结束」，吞掉错误避免未捕获 rejection；错误仍由 run 返回给调用方
+    syncQueue = run.catch(() => {});
+    return run;
+  },
+
   // 核心：将所有内存/本地存储数据同步到选中的文件
-  syncToFile: async () => {
+  syncToFileInternal: async () => {
     const meta = db.getMetadata();
 
     if (meta.syncMode === 'server') {
@@ -153,8 +172,12 @@ export const db = {
           if (typeof result.data === 'string' && result.data.trim()) {
             db.importAllData(result.data, '部署端服务器：药品.json');
           }
-          if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('medcab:server-conflict'));
-          throw new Error('药箱已被其他设备更新，已拉取最新数据，请重试本次操作');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('medcab:server-conflict', {
+              detail: '药箱已被其他设备更新，已拉取最新数据，请重试本次操作'
+            }));
+          }
+          throw new ServerConflictError();
         }
         if (!res.ok || !result.success) {
           meta.isPermissionDenied = true;
@@ -167,7 +190,8 @@ export const db = {
         meta.lastSyncTime = new Date().toLocaleTimeString();
         db.saveMetadata(meta);
       } catch (e: any) {
-        console.error('服务器同步失败:', e);
+        if (e?.isConflict) console.info('服务器数据已更新:', e?.message);
+        else console.error('服务器同步失败:', e);
         throw e;
       }
       return;
@@ -207,6 +231,11 @@ export const db = {
     db.saveMetadata(meta);
     // 异步同步失败不能变成未捕获的 Promise rejection，否则界面毫无提示
     db.syncToFile().catch((e: any) => {
+      // 409 冲突已由 medcab:server-conflict 温和提示并自动拉取最新数据，不再叠加红色「同步失败」报错
+      if (e?.isConflict) {
+        console.info('服务器数据已更新:', e?.message);
+        return;
+      }
       console.error('数据同步失败:', e);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('medcab:sync-error', { detail: e?.message || '未知错误' }));
@@ -275,8 +304,8 @@ export const db = {
 
         if (!success && !data) {
            // File not found on server, try to create it by syncing
-           await db.syncToFile();
-           // if syncToFile throws, we catch it
+           try { await db.syncToFile(); }
+           catch (e: any) { if (!e?.isConflict) throw e; }
         } else if (success && data && typeof data === 'string' && data.trim()) {
            db.importAllData(data, '部署端服务器：药品.json');
         }

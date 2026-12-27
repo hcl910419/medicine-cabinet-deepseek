@@ -32,6 +32,10 @@ const bumpRevision = () => {
 
 /** 全家共享的药箱数据。GET 返回 revision 供多设备并发写入时做冲突检测 */
 app.get('/api/server-db', (req, res) => {
+  // 禁止浏览器缓存 GET 响应，避免客户端读到过期 revision 而误触发 409
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   try {
     if (fs.existsSync(DB_PATH)) {
       res.json({ success: true, data: fs.readFileSync(DB_PATH, 'utf-8'), ...readRevision() });

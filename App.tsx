@@ -123,11 +123,11 @@ const App: React.FC = () => {
     init();
   }, []);
 
-  // 多人同时改药箱时，以服务器数据为准刷新并提示
+  // 多人同时改药箱时，以服务器数据为准刷新并温和提示（409 不再走红色「同步失败」）
   useEffect(() => {
-    const handler = () => {
+    const handler = (e: Event) => {
       refreshData();
-      showToast('药箱已被其他设备更新，已刷新为最新数据', 'info');
+      showToast(String((e as CustomEvent).detail || '药箱已被其他设备更新，已刷新为最新数据'), 'info');
     };
     const onSyncError = (e: Event) => {
       showToast('数据同步失败：' + ((e as CustomEvent).detail || '未知错误') + '，请检查服务器', 'error');
