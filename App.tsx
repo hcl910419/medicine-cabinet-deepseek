@@ -102,6 +102,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
     const init = async () => {
+      await db.initStorage();
       await db.autoConnect();
       // 部署在服务器上时自动接入全家共享数据；纯静态预览无 API 时静默跳过
       await db.autoConnectServer();
@@ -128,8 +129,23 @@ const App: React.FC = () => {
       refreshData();
       showToast('药箱已被其他设备更新，已刷新为最新数据', 'info');
     };
+    const onSyncError = (e: Event) => {
+      showToast('数据同步失败：' + ((e as CustomEvent).detail || '未知错误') + '，请检查服务器', 'error');
+    };
+    const onStorageError = (e: Event) => {
+      showToast(String((e as CustomEvent).detail || '本地存储异常'), 'error');
+    };
+    const onPhotosReady = () => refreshData();
     window.addEventListener('medcab:server-conflict', handler);
-    return () => window.removeEventListener('medcab:server-conflict', handler);
+    window.addEventListener('medcab:sync-error', onSyncError);
+    window.addEventListener('medcab:storage-error', onStorageError);
+    window.addEventListener('medcab:photos-ready', onPhotosReady);
+    return () => {
+      window.removeEventListener('medcab:server-conflict', handler);
+      window.removeEventListener('medcab:sync-error', onSyncError);
+      window.removeEventListener('medcab:storage-error', onStorageError);
+      window.removeEventListener('medcab:photos-ready', onPhotosReady);
+    };
   }, []);
 
   const refreshData = () => {
@@ -219,11 +235,16 @@ const App: React.FC = () => {
       symptoms: parseSymptomTags(symptomTagsInput),
       customFields: formData.customFields || []
     };
-    db.saveMedicine(newMed);
-    refreshData();
-    setCurrentView('cabinet');
-    resetFormData();
-    showToast('药品已保存', 'success');
+    try {
+      db.saveMedicine(newMed);
+      refreshData();
+      setCurrentView('cabinet');
+      resetFormData();
+      showToast('药品已保存', 'success');
+    } catch (e: any) {
+      console.error('保存药品失败:', e);
+      showToast('保存失败：' + (e?.message || '未知错误'), 'error');
+    }
   };
 
   const resetFormData = () => {
@@ -304,7 +325,10 @@ const App: React.FC = () => {
       }
       return m;
     });
-    if (changed > 0) db.saveMedicinesBatch(updated);
+    if (changed > 0) {
+      try { db.saveMedicinesBatch(updated); }
+      catch (e: any) { showToast('标签保存失败：' + (e?.message || '未知错误'), 'error'); return; }
+    }
     refreshData();
     showToast(changed > 0 ? `已为 ${changed} 种药品补全病症标签` : '所有药品标签已是最新', changed > 0 ? 'success' : 'info');
   };
@@ -518,10 +542,14 @@ const App: React.FC = () => {
     if (cameraMode === 'photo-detail') {
       if (!selectedMedicine) return;
       const updated: Medicine = { ...selectedMedicine, photoUrl: base64 };
-      db.saveMedicine(updated);
-      refreshData();
-      setSelectedMedicine(updated);
-      showToast('药盒照片已更新（未调用 AI 识别）');
+      try {
+        db.saveMedicine(updated);
+        refreshData();
+        setSelectedMedicine(updated);
+        showToast('药盒照片已更新（未调用 AI 识别）');
+      } catch (e: any) {
+        showToast('照片保存失败：' + (e?.message || '未知错误'), 'error');
+      }
       return;
     }
     // 录入/编辑页换图：只更新表单里的图片，不调用任何 API
@@ -1270,10 +1298,14 @@ const App: React.FC = () => {
                   {selectedMedicine.photoUrl && (
                     <button onClick={() => {
                       const updated: Medicine = { ...selectedMedicine, photoUrl: undefined };
-                      db.saveMedicine(updated);
-                      refreshData();
-                      setSelectedMedicine(updated);
-                      showToast('药盒照片已删除（未调用 AI 识别）');
+                      try {
+                        db.saveMedicine(updated);
+                        refreshData();
+                        setSelectedMedicine(updated);
+                        showToast('药盒照片已删除（未调用 AI 识别）');
+                      } catch (e: any) {
+                        showToast('照片删除失败：' + (e?.message || '未知错误'), 'error');
+                      }
                     }} className="w-10 h-10 bg-white border border-slate-100 text-red-500 rounded-2xl flex items-center justify-center shadow-sm active:scale-90 transition-all" title="删除照片">
                       <i className="fa-solid fa-trash-can text-xs"></i>
                     </button>

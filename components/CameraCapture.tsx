@@ -115,13 +115,18 @@ const CameraCapture: React.FC<Props> = ({ onCapture, onClose, title, hint }) => 
 
   const capturePhoto = () => {
     if (videoRef.current && isActive) {
+      const video = videoRef.current;
+      if (!video.videoWidth || !video.videoHeight) return;
+      // 等比缩放到最长边 1280 并适度压缩：避免原始分辨率照片占满本地存储配额
+      const MAX_SIDE = 1280;
+      const scale = Math.min(1, MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
       const canvas = document.createElement('canvas');
-      canvas.width = videoRef.current.videoWidth;
-      canvas.height = videoRef.current.videoHeight;
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.drawImage(videoRef.current, 0, 0);
-        const data = canvas.toDataURL('image/jpeg', 0.9);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const data = canvas.toDataURL('image/jpeg', 0.75);
         onCapture(data);
         stopCamera();
         onClose();

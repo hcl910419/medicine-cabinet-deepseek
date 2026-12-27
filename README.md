@@ -26,6 +26,7 @@ AI 驱动的家庭药品管理应用：拍照识别药品、按病症关键词�
 3. 新增局域网 Windows 部署包（`deploy/`）、全家数据共享服务端（`server.ts`）、多设备 revision 冲突检测与服务器侧定时 JSON 快照（`scripts/`）。
 4. 照片与 AI 识别解耦：换药盒照片不再调用 API，只有显式点「再次识别」才识别。
 5. 修复上游 `dist/server.cjs` 的 CJS / `import.meta` 启动崩溃（改为 ESM `dist/server.mjs`）。
+6. 药盒照片改存 IndexedDB 并在拍照时等比压缩（最长边 1280、JPEG 0.75），旧数据自动迁移；存储写入与服务器同步失败改为明确提示，不再静默失败。
 
 > 上游在线体验页仍使用 Gemini 引擎；本仓库的 GitHub Pages（若启用）是**本改造版**，需要自己填 DeepSeek Key 才能用拍照识别与 AI 问答。
 
@@ -43,7 +44,7 @@ AI 驱动的家庭药品管理应用：拍照识别药品、按病症关键词�
 - 🔑 **多 Key 管理**：支持配置多个 API Key 并一键切换
 - 🕒 **定时备份**（本版新增）：应用内「我的 → 定时备份」可配 **每日 / 每 X 日 / 每周 X** + 执行时刻 + 保留份数；**需部署服务端**，由 Windows 计划任务无人值守生成 JSON 快照，支持「立即生成一次快照」与状态/最近快照列表。每 X 日以起算日为锚点按日历日取模，跨月不重置
 - 🌐 **局域网 HTTPS 部署**（本版新增）：`deploy/` 提供 mkcert 私有 CA + Caddy 的完整 Windows 部署包，手机装一次根证书即可拍照识药；Node 服务让全家设备共用一份药箱数据，带 revision 冲突检测避免互相覆盖
-- 💾 **数据自主**：默认存浏览器本地（药箱等业务数据在 localStorage；IndexedDB 仅用于保存 File System Access API 的文件句柄），也可连接本地文件；部署服务端后全家共用 `medicine-db.json`
+- 💾 **数据自主**：默认存浏览器本地——药品文本元数据等业务数据在 localStorage，**药盒照片在 IndexedDB**（另有 IndexedDB 保存 File System Access API 的文件句柄），也可连接本地文件；部署服务端后全家共用 `medicine-db.json`
 
 ## 🚀 快速开始（本地运行）
 
@@ -76,7 +77,7 @@ npm run backup       # 手动检查/生成一次定时快照（服务器计划�
 | 前端框架 | React 19 + TypeScript |
 | 构建工具 | Vite 6 |
 | AI 能力 | DeepSeek API：`deepseek-flash`（视觉识别/图片提问）、`deepseek-v4-pro`（文本问答）、Search API（扫码反查）；OpenAI 兼容 `/chat/completions` + `response_format: json_object` |
-| 本地存储 | localStorage（业务数据）+ IndexedDB（文件句柄）+ File System Access API（本地文件同步） |
+| 本地存储 | localStorage（药品文本等业务数据）+ IndexedDB（药盒照片 + 文件句柄）+ File System Access API（本地文件同步） |
 | 可选后端 | Express（`server.ts`，打包为 `dist/server.mjs`，提供 `/api/server-db`、`/api/backup-*`） |
 | 定时快照 | `scripts/backup-lib.mjs` + `scripts/backup.mjs`，Windows 计划任务每 15 分钟检查一次 |
 | 局域网 HTTPS | mkcert 私有 CA + Caddy 反向代理（`deploy/`） |
@@ -102,6 +103,12 @@ A: 会。扫码模式额外调用一次 DeepSeek Search API（按成功请求次
 **Q: 扫码入库后照片是二维码，想换成药盒正面照，会重新扣费吗？**
 A: 不会。详情页点「更换药盒照片」拍照后直接落库，编辑页点图片区拍照只更新表单里的图片，两者都不调用 DeepSeek，也不会改动药品其他字段。若还想用新照片更新名称、适应症等信息，在编辑页点「再次识别」（会弹确认框，识别结果覆盖表单已填内容），这时才发起一次 OCR 视觉识别，不走收费的条码检索；主页「拍照识别 / 扫码入库」入口的原有识别行为不变。
 
+**Q: 药盒照片存在哪里？老数据要手动迁移吗？导出备份会受影响吗？**
+A: 拍照时先等比缩到最长边 1280、JPEG 质量 0.75，再存入浏览器 IndexedDB（`SmartMedPhotoDB` 的 `photos` store，以药品 id 为键），localStorage 只保留药品文本字段。启动时 `db.initStorage()` 会**自动把旧版 localStorage 里的 `photoUrl` 迁入 IndexedDB**，顺序是「先写 IndexedDB 成功、再剥离旧字段」，中途失败不会丢照片，无需手动操作；若 IndexedDB 不可用则自动保持原有 localStorage 行为并提示。**导出功能不受影响**：导出 / 服务器同步 / 定时快照仍是包含全部照片的完整 JSON（内存照片缓存会在导出时合并回去），导入旧格式备份也会自动把照片写回 IndexedDB；因此这些 JSON 的体积仍随照片数量增长，服务端请求上限为 50mb。
+
+**Q: 录入很多条药品后点「保存」没反应、也没有报错，是怎么回事？**
+A: 旧版把照片塞进 localStorage，约 30 条带图药品就会顶满浏览器 5MiB 配额，`setItem` 抛 `QuotaExceededError` 且当时无人捕获，导致保存后的提示与跳页代码全部中断。本版已把照片迁到 IndexedDB 并压缩，同时给所有存储写入加了异常捕获：真再遇到配额不足或 IndexedDB 故障，会直接显示「保存失败：本地存储空间已满…」或「数据同步失败…」的红色提示，不再静默失败。若你用的是旧版 `dist`，请重新 `npm run build` 并更新服务器上的部署文件。
+
 **Q: 为什么不用 Gemini 的 responseSchema / googleSearch？**
 A: 二者是 Gemini 专有能力。这里改用 `response_format: {"type":"json_object"}` + prompt 内 JSON 示例约束输出，并用独立 Search API 做两步检索；原有正则提取 JSON 的兜底逻辑保留。
 
@@ -112,7 +119,7 @@ A: 纯静态网页没有常驻进程，页面关掉定时器就不跑，且无�
 A: 按 DEPLOY.md 部署服务端后是同一份：应用启动时自动连 `/api/server-db`，载入服务器数据，之后每次改动写回。两台设备同时写时后写入方会收到 409 冲突，应用自动刷新为服务器最新数据并提示重做本次操作，避免静默覆盖。纯静态 / GitHub Pages 模式下各设备数据互不相通，只能靠导出导入 JSON 传递。
 
 **Q: 我的药品数据会上传吗？**
-A: 默认全部存在浏览器本地；使用局域网服务器部署时，数据会同步到你自己服务器上的 `data/medicine-db.json`，不经过公网。除非你主动部署了服务端，否则不会离开设备。AI 识别时，药盒照片会发送给你自己配置的 DeepSeek API（这是唯一出设备的业务数据）。
+A: 默认全部存在浏览器本地（照片在 IndexedDB）；使用局域网服务器部署时，数据会同步到你自己服务器上的 `data/medicine-db.json`（含照片的完整 JSON），不经过公网。除非你主动部署了服务端，否则不会离开设备。AI 识别时，药盒照片会发送给你自己配置的 DeepSeek API（这是唯一出设备的业务数据）。
 
 **Q: 手机能用吗？**
 A: 能，是响应式移动网页界面（**不是 PWA / 没有离线 service worker**），手机浏览器打开即可使用；拍照识药需允许摄像头权限，且必须走 HTTPS 或 localhost。

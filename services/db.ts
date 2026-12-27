@@ -1,5 +1,6 @@
 
 import { Medicine, MedicineCategory, FamilyMember, MedicationPlan, ChatMessage, ApiKeyEntry, MedicationHistory, MedicalApiConfig, BackupConfig, BackupStatus } from '../types';
+import { photoStore } from './photoStore';
 
 const STORAGE_KEY = 'smart_med_cabinet_db';
 const PROFILES_KEY = 'smart_med_family_profiles';
@@ -79,14 +80,59 @@ const idb = {
   }
 };
 
+/** localStorage 写入统一入口：把配额等异常转成用户能看懂的中文错误，不再静默失败 */
+const safeSet = (key: string, value: string): void => {
+  try {
+    localStorage.setItem(key, value);
+  } catch (e: any) {
+    const quota = e?.name === 'QuotaExceededError' || e?.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e?.code === 22;
+    throw new Error(quota
+      ? '本地存储空间已满，无法保存。请先导出备份，再删除部分药盒照片或聊天记录后重试。'
+      : `本地存储写入失败：${e?.message || '未知错误'}`);
+  }
+};
+
+/** 写药品：照片剥离到 IndexedDB，localStorage 只留文本元数据 */
+const writeMedicines = (list: Medicine[]): void => {
+  if (!photoStore.isAvailable()) {
+    safeSet(STORAGE_KEY, JSON.stringify(list));
+    return;
+  }
+  const metas = list.map(m => {
+    if (m.photoUrl) photoStore.set(m.id, m.photoUrl);
+    else photoStore.remove(m.id);
+    const { photoUrl, ...rest } = m;
+    return rest as Medicine;
+  });
+  safeSet(STORAGE_KEY, JSON.stringify(metas));
+};
+
 export const db = {
+  /**
+   * 启动初始化：先载入 IndexedDB 照片缓存并迁移旧数据，再进行任何联网/重连。
+   * 迁移顺序是「先写 IndexedDB 成功 → 再剥离 localStorage」，中途失败也不会丢照片。
+   */
+  initStorage: async (): Promise<{ available: boolean; migrated: number }> => {
+    let legacy: Array<{ id?: string; photoUrl?: string }> = [];
+    try { legacy = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { legacy = []; }
+    const res = await photoStore.init(legacy);
+    if (res.available && res.migrated > 0) {
+      try {
+        const stripped = legacy.map(m => { const { photoUrl, ...rest } = m; return rest; });
+        safeSet(STORAGE_KEY, JSON.stringify(stripped));
+      } catch (e) { console.error('旧照片剥离失败（IndexedDB 中已有副本，不会丢图）:', e); }
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('medcab:photos-ready'));
+    }
+    return res;
+  },
+
   getMetadata: (): DbMetadata => {
     const data = localStorage.getItem(DB_METADATA_KEY);
     return data ? JSON.parse(data) : DEFAULT_METADATA;
   },
 
   saveMetadata: (meta: DbMetadata) => {
-    localStorage.setItem(DB_METADATA_KEY, JSON.stringify(meta));
+    safeSet(DB_METADATA_KEY, JSON.stringify(meta));
   },
 
   // 核心：将所有内存/本地存储数据同步到选中的文件
@@ -159,7 +205,13 @@ export const db = {
     const meta = db.getMetadata();
     meta.lastSyncTime = new Date().toLocaleTimeString();
     db.saveMetadata(meta);
-    db.syncToFile(); // 触发文件写入
+    // 异步同步失败不能变成未捕获的 Promise rejection，否则界面毫无提示
+    db.syncToFile().catch((e: any) => {
+      console.error('数据同步失败:', e);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('medcab:sync-error', { detail: e?.message || '未知错误' }));
+      }
+    });
   },
 
   // 自动重连逻辑
@@ -293,9 +345,15 @@ export const db = {
     db.saveMetadata(meta);
   },
 
+  /** 同步接口保持不变：读元数据后合并内存中的照片缓存 */
   getMedicines: (): Medicine[] => {
     const data = localStorage.getItem(STORAGE_KEY);
-    return data ? JSON.parse(data) : [];
+    const list: Medicine[] = data ? JSON.parse(data) : [];
+    if (!photoStore.isAvailable()) return list;
+    return list.map(m => {
+      const url = photoStore.get(m.id);
+      return url ? { ...m, photoUrl: url } : m;
+    });
   },
 
   saveMedicine: (medicine: Medicine): void => {
@@ -303,19 +361,20 @@ export const db = {
     const index = meds.findIndex(m => m.id === medicine.id);
     if (index > -1) meds[index] = medicine;
     else meds.push(medicine);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(meds));
+    writeMedicines(meds);
     db.updateSyncTime();
   },
 
   /** 批量写入（如批量补全病症标签）：只触发一次文件同步 */
   saveMedicinesBatch: (list: Medicine[]): void => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    writeMedicines(list);
     db.updateSyncTime();
   },
 
   deleteMedicines: (ids: string[]): void => {
     const meds = db.getMedicines().filter(m => !ids.includes(m.id));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(meds));
+    writeMedicines(meds);
+    if (photoStore.isAvailable()) ids.forEach(id => photoStore.remove(id));
     db.updateSyncTime();
   },
 
@@ -329,7 +388,7 @@ export const db = {
     const index = profiles.findIndex(p => p.id === profile.id);
     if (index > -1) profiles[index] = profile;
     else profiles.push(profile);
-    localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+    safeSet(PROFILES_KEY, JSON.stringify(profiles));
     db.updateSyncTime();
   },
 
@@ -343,13 +402,13 @@ export const db = {
     const index = plans.findIndex(p => p.id === plan.id);
     if (index > -1) plans[index] = plan;
     else plans.push(plan);
-    localStorage.setItem(PLANS_KEY, JSON.stringify(plans));
+    safeSet(PLANS_KEY, JSON.stringify(plans));
     db.updateSyncTime();
   },
 
   deletePlan: (id: string): void => {
     const plans = db.getPlans().filter(p => p.id !== id);
-    localStorage.setItem(PLANS_KEY, JSON.stringify(plans));
+    safeSet(PLANS_KEY, JSON.stringify(plans));
     db.updateSyncTime();
   },
 
@@ -363,7 +422,7 @@ export const db = {
       const mIdx = meds.findIndex(m => m.id === plan.medicineId);
       if (mIdx > -1) {
         meds[mIdx].stock = Math.max(0, meds[mIdx].stock - plan.dosageAmount);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(meds));
+        writeMedicines(meds);
       }
 
       const historyEntry: MedicationHistory = {
@@ -379,10 +438,10 @@ export const db = {
       };
       const history = db.getHistory();
       history.unshift(historyEntry);
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+      safeSet(HISTORY_KEY, JSON.stringify(history));
       
       plan.lastTakenTimestamp = Date.now();
-      localStorage.setItem(PLANS_KEY, JSON.stringify(plans));
+      safeSet(PLANS_KEY, JSON.stringify(plans));
       db.updateSyncTime();
     }
   },
@@ -398,7 +457,7 @@ export const db = {
   },
 
   saveApiKeys: (keys: ApiKeyEntry[]): void => {
-    localStorage.setItem(KEYS_KEY, JSON.stringify(keys));
+    safeSet(KEYS_KEY, JSON.stringify(keys));
     db.updateSyncTime();
   },
 
@@ -408,7 +467,7 @@ export const db = {
   },
 
   saveChatHistory: (history: ChatMessage[]): void => {
-    localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(history));
+    safeSet(CHAT_HISTORY_KEY, JSON.stringify(history));
     db.updateSyncTime();
   },
 
@@ -418,7 +477,7 @@ export const db = {
   },
 
   saveMedicalApiConfig: (config: MedicalApiConfig): void => {
-    localStorage.setItem(MED_API_KEY, JSON.stringify(config));
+    safeSet(MED_API_KEY, JSON.stringify(config));
     db.updateSyncTime();
   },
 
@@ -438,12 +497,21 @@ export const db = {
   importAllData: (jsonStr: string, fileName: string): boolean => {
     try {
       const data = JSON.parse(jsonStr);
-      if (data.medicines) localStorage.setItem(STORAGE_KEY, JSON.stringify(data.medicines));
-      if (data.profiles) localStorage.setItem(PROFILES_KEY, JSON.stringify(data.profiles));
-      if (data.plans) localStorage.setItem(PLANS_KEY, JSON.stringify(data.plans));
-      if (data.history) localStorage.setItem(HISTORY_KEY, JSON.stringify(data.history));
-      if (data.chatHistory) localStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(data.chatHistory));
-      if (data.apiKeys) localStorage.setItem(KEYS_KEY, JSON.stringify(data.apiKeys));
+      if (data.medicines) {
+        // 旧格式备份 / 服务器快照里的药品自带 photoUrl，导入时写入照片库并剥离元数据
+        if (photoStore.isAvailable()) {
+          const photos: Array<[string, string]> = data.medicines
+            .filter((m: Medicine) => m.id && m.photoUrl)
+            .map((m: Medicine) => [m.id, m.photoUrl as string]);
+          photoStore.replaceAll(photos);
+        }
+        writeMedicines(data.medicines);
+      }
+      if (data.profiles) safeSet(PROFILES_KEY, JSON.stringify(data.profiles));
+      if (data.plans) safeSet(PLANS_KEY, JSON.stringify(data.plans));
+      if (data.history) safeSet(HISTORY_KEY, JSON.stringify(data.history));
+      if (data.chatHistory) safeSet(CHAT_HISTORY_KEY, JSON.stringify(data.chatHistory));
+      if (data.apiKeys) safeSet(KEYS_KEY, JSON.stringify(data.apiKeys));
       
       const meta = db.getMetadata();
       meta.isConnected = true;
