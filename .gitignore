@@ -1,0 +1,15 @@
+# 依赖与本地环境
+node_modules/
+.env
+.env.*
+*.log
+
+# 部署运行时数据（含私钥、CA 私钥、药箱数据，切勿提交）
+data/
+certs/
+ca/
+caddy/
+deploy/*.log
+
+# 构建中间文件
+*.tsbuildinfo

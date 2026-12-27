@@ -1,0 +1,31 @@
+# All relative paths below are resolved against Caddy's current working directory,
+# which must be the deployment root (<ROOT>). install-tasks.ps1 sets WorkingDirectory=<ROOT>;
+# when starting Caddy manually, cd into <ROOT> first.
+# Only the site address (IP 192.168.2.136 + port 8443) is fixed; the folder can be moved anywhere.
+# Port 443 on this server belongs to another service (nginx / calibre-web), so we use 8443.
+
+{
+	admin off
+}
+
+# 主站点：mkcert 签发的证书（SAN 含 192.168.2.136）
+https://192.168.2.136:8443 {
+	tls certs/192.168.2.136.pem certs/192.168.2.136-key.pem
+
+	# 数据同步与备份接口 -> Node 服务
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3000
+	}
+
+	# 静态前端（npm run build 的产物）
+	handle {
+		root * dist
+		file_server
+	}
+}
+
+# 证书分发页：手机在信任根证书之前无法访问 HTTPS，用 HTTP 单独提供一个下载入口
+http://192.168.2.136:8080 {
+	root * ca
+	file_server browse
+}
